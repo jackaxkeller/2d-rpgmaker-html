@@ -1,0 +1,1088 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Pixel RPG Engine - Drag Paint + Tiles + Events + Branching Dialogue</title>
+
+<style>
+body{
+  margin:0;
+  background:black;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  font-family:monospace;
+  color:white;
+}
+canvas{ image-rendering:pixelated; display:block; }
+.panel{
+  width:640px;
+  background:#111;
+  padding:10px;
+  border-top:2px solid #333;
+  box-sizing:border-box;
+}
+.panel h3{ margin:0 0 8px 0; }
+.panel button,.panel input,.panel textarea,.panel select{ margin:4px 4px 4px 0; }
+
+#editorStatus{
+  width:640px;
+  background:#000;
+  padding:6px;
+  border-top:2px solid #222;
+  font-size:14px;
+  box-sizing:border-box;
+}
+
+#dialogueBox{
+  position:absolute;
+  bottom:20px;
+  width:600px;
+  background:#000;
+  border:2px solid white;
+  padding:10px;
+  display:none;
+  box-sizing:border-box;
+  white-space:pre-wrap;
+  line-height:1.2;
+}
+.smallnote { opacity: 0.85; font-size: 12px; }
+hr{ border: none; border-top: 1px solid #333; margin: 8px 0; }
+</style>
+</head>
+<body>
+
+<canvas id="game" width="640" height="360"></canvas>
+<div id="dialogueBox"></div>
+<div id="editorStatus"></div>
+
+<div class="panel">
+  <h3>Map Options</h3>
+  <label>Active Layer:</label>
+  <select id="layerSelect">
+    <option value="0">Ground</option>
+    <option value="1">Walls</option>
+    <option value="2">Decoration</option>
+  </select>
+  <button id="saveBtn">Save Map</button>
+  <button id="loadBtn">Load Map</button>
+</div>
+
+<div class="panel">
+  <h3>Tile Editor</h3>
+  <button id="uploadTileBtn">Upload Image</button>
+  <input type="text" id="tileName" placeholder="Tile Name">
+  <input type="text" id="tileKey" placeholder="Key Bind (single char)">
+  <label><input type="checkbox" id="tileCollision"> Collision</label>
+  <button id="saveTileBtn">Save Tile</button>
+</div>
+
+<div class="panel">
+  <h3>Event Editor</h3>
+
+  <div>
+    <input type="text" id="eventName" placeholder="Event Name">
+    <select id="eventTrigger">
+      <option value="touch">Player Touch</option>
+      <option value="press">Press F</option>
+    </select>
+  </div>
+
+  <hr>
+
+  <div>
+    <b>Dialogue State</b>
+    <select id="stateSelect"></select>
+    <button id="addStateBtn">Add State</button>
+  </div>
+
+  <div class="smallnote">
+    Each state retains its own text/options. Use “Save Text” to store edits for the current state.
+  </div>
+
+  <div style="margin-top:6px;">
+    <textarea id="stateText" rows="3" cols="60" placeholder="NPC dialogue text for this state..."></textarea>
+  </div>
+
+  <label style="display:block;margin-top:6px;">
+    <input type="checkbox" id="aiTalkToggle"> AI Talk (free text input)
+  </label>
+
+  <div style="margin-top:6px;">
+    <label>Number of Options:</label>
+    <select id="optionCount">
+      <option value="0">0</option>
+      <option value="1">1</option>
+      <option value="2" selected>2</option>
+      <option value="3">3</option>
+    </select>
+    <button id="saveStateBtn">Save Text</button>
+  </div>
+
+  <div id="optionFields"></div>
+
+  <hr>
+
+  <button id="saveEventBtn">Save Event Template</button>
+  <div class="smallnote">After saving template: press <b>T</b> and click tiles to place the event.</div>
+</div>
+
+<script>
+/* =========================
+   CORE CONSTANTS + STATE
+========================= */
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const dialogueBox = document.getElementById("dialogueBox");
+const editorStatus = document.getElementById("editorStatus");
+
+const TILE_SIZE = 16;
+const MAP_WIDTH = 30;
+const MAP_HEIGHT = 20;
+const LAYER_COUNT = 3;
+
+const layerNames = ["Ground","Walls","Decoration"];
+
+let activeLayer = 0;
+let editMode = false;
+let eraseMode = false;
+let eventPlacementMode = false;
+let isDragging = false;
+
+let selectedTileKey = "1";
+let currentRotation = 0; // 0/90/180/270
+let uploadedImage = null;
+let uploadedImageDataURL = null;
+
+let currentEventTemplate = null;
+
+/* Dialogue runtime session */
+let dialogueSession = null; // { eventKey, nodeIndex }
+let lockedEventKey = null;  // retrigger guard: lock until player leaves tile
+
+/* =========================
+   TILE REGISTRY
+========================= */
+const tiles = {
+  "1": { name:"Floor", color:"#8B5A2B", collision:false },
+  "2": { name:"Wall",  color:"#666666", collision:true }
+};
+
+/* =========================
+   MULTI-LAYER MAP
+========================= */
+const map = Array.from({length:LAYER_COUNT}, () =>
+  Array.from({length:MAP_HEIGHT}, () =>
+    Array.from({length:MAP_WIDTH}, () => null)
+  )
+);
+
+/* =========================
+   EVENT MAP
+========================= */
+const events = {};
+
+/* =========================
+   INPUT
+========================= */
+const keys = {};
+
+function isDialogueOpen(){ return dialogueSession !== null; }
+
+function closeDialogue(){
+  dialogueBox.style.display = "none";
+  dialogueSession = null;
+}
+
+function renderDialogue(){
+  if (!dialogueSession) return;
+  const ev = events[dialogueSession.eventKey];
+  if (!ev || !ev.dialogueTree) { closeDialogue(); return; }
+
+  const node = ev.dialogueTree.nodes[dialogueSession.nodeIndex];
+  if (!node) { closeDialogue(); return; }
+
+  let text = node.text || "";
+  const opts = Array.isArray(node.options) ? node.options : [];
+
+  // AI Talk: free text chat UI
+  if (node.aiTalk) {
+    renderAITalk(node, text);
+    return;
+  }
+
+  if (opts.length > 0) {
+    text += "\n\n";
+    for (let i = 0; i < opts.length && i < 3; i++) {
+      const line = opts[i]?.reply ?? "";
+      text += `${i+1}) ${line}\n`;
+    }
+    text += "\n(Press 1/2/3 to choose. Press X to close)";
+  } else {
+    text += "\n\n(Press X to close)";
+  }
+
+  dialogueBox.innerText = text;
+  dialogueBox.style.display = "block";
+}
+
+function startDialogue(eventKey, startNodeIndex){
+  if (dialogueSession) return;
+  dialogueSession = { eventKey, nodeIndex: startNodeIndex ?? 0 };
+  renderDialogue();
+}
+
+function chooseDialogueOption(optionIndex){
+  if (!dialogueSession) return;
+  const ev = events[dialogueSession.eventKey];
+  const node = ev?.dialogueTree?.nodes?.[dialogueSession.nodeIndex];
+  const opt = node?.options?.[optionIndex];
+  if (!opt) return;
+
+  if (opt.next === -1) { closeDialogue(); return; }
+
+  const nextIndex = opt.next;
+  if (typeof nextIndex !== "number" || nextIndex < 0 || nextIndex >= ev.dialogueTree.nodes.length) {
+    closeDialogue();
+    return;
+  }
+
+  dialogueSession.nodeIndex = nextIndex;
+  renderDialogue();
+}
+
+
+/* =========================
+   AI TALK (simple offline chat)
+========================= */
+function ensureAIHistory(){
+  if (!dialogueSession) return;
+  if (!Array.isArray(dialogueSession.aiHistory)) dialogueSession.aiHistory = [];
+}
+
+function npcRespond(userText, node){
+  // Very simple rule-based responder (offline, no network).
+  const t = String(userText || "").trim().toLowerCase();
+
+  if (t === "") return "…cat got your tongue?";
+  if (t.includes("hello") || t.includes("hi")) return "Hello, traveler.";
+  if (t.includes("help")) return "I can’t do miracles, but I can point you somewhere useful.";
+  if (t.includes("quest")) return "Quests are just chores with better branding.";
+  if (t.includes("bye") || t.includes("goodbye")) return "Farewell.";
+  if (t.includes("name")) return "Names are slippery things. You can call me NPC.";
+  if (t.includes("where")) return "Somewhere between here and the edge of the map.";
+  if (t.includes("why")) return "Because the universe is weird and we’re stuck inside it.";
+  if (t.includes("lol") || t.includes("haha")) return "I approve of joy. It’s underused.";
+
+  const fallback = [
+    "Interesting.",
+    "Tell me more.",
+    "…and how does that make you feel? (Just kidding. Mostly.)",
+    "The plot thickens.",
+    "That’s one way to put it."
+  ];
+  return fallback[Math.floor(Math.random() * fallback.length)];
+}
+
+function renderAITalk(node, introText){
+  ensureAIHistory();
+  const history = dialogueSession.aiHistory;
+
+  // Build a tiny chat log (keep it short so it doesn't explode)
+  const last = history.slice(-10).map(m => {
+    const who = m.from === "player" ? "You" : "NPC";
+    return `<div><b>${who}:</b> ${escapeHTML(m.text)}</div>`;
+  }).join("");
+
+  dialogueBox.style.display = "block";
+  dialogueBox.innerHTML = `
+    <div>${escapeHTML(introText)}</div>
+    <hr>
+    <div id="aiChatLog" style="max-height:120px; overflow:auto; margin-bottom:6px;">${last || '<div class="smallnote">Type something below and press Enter.</div>'}</div>
+    <div id="aiTalkUI" style="display:flex; gap:6px; align-items:center;">
+      <input id="aiTalkInput" placeholder="Type your response..." style="flex:1; padding:4px;">
+      <button id="aiTalkSendBtn">Send</button>
+    </div>
+    <div class="smallnote" style="margin-top:6px;">Enter: send • X: close</div>
+  `;
+
+  const input = document.getElementById("aiTalkInput");
+  const btn = document.getElementById("aiTalkSendBtn");
+  if (btn) btn.onclick = sendAITalk;
+  if (input) input.focus();
+
+  // Scroll to bottom of chat log
+  const log = document.getElementById("aiChatLog");
+  if (log) log.scrollTop = log.scrollHeight;
+}
+
+function sendAITalk(){
+  if (!dialogueSession) return;
+  const input = document.getElementById("aiTalkInput");
+  if (!input) return;
+
+  const msg = input.value;
+  input.value = "";
+
+  ensureAIHistory();
+  dialogueSession.aiHistory.push({ from:"player", text: msg });
+
+  const ev = events[dialogueSession.eventKey];
+  const node = ev?.dialogueTree?.nodes?.[dialogueSession.nodeIndex];
+
+  const reply = npcRespond(msg, node);
+  dialogueSession.aiHistory.push({ from:"npc", text: reply });
+
+  // Auto-close on "bye"
+  if (String(msg || "").toLowerCase().includes("bye")) { closeDialogue(); return; }
+
+  renderAITalk(node, node?.text || "");
+}
+
+function escapeHTML(s){
+  return String(s ?? "")
+    .replaceAll("&","&amp;")
+    .replaceAll("<","&lt;")
+    .replaceAll(">","&gt;")
+    .replaceAll('"',"&quot;")
+    .replaceAll("'","&#039;");
+}
+
+window.addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  keys[k] = true;
+
+  if (isDialogueOpen()) {
+    const ev = events[dialogueSession.eventKey];
+    const node = ev?.dialogueTree?.nodes?.[dialogueSession.nodeIndex];
+
+    if (k === "x") { closeDialogue(); e.preventDefault(); return; }
+
+    // AI Talk mode: allow typing into the input; Enter sends.
+    if (node?.aiTalk) {
+      if (e.key === "Enter") { sendAITalk(); e.preventDefault(); return; }
+      return;
+    }
+
+    if (k === "1") { chooseDialogueOption(0); e.preventDefault(); return; }
+    if (k === "2") { chooseDialogueOption(1); e.preventDefault(); return; }
+    if (k === "3") { chooseDialogueOption(2); e.preventDefault(); return; }
+    return;
+  }
+
+  if (k === "e") editMode = !editMode;
+  if (e.key === "Delete") eraseMode = !eraseMode;
+  if (k === "r") currentRotation = (currentRotation + 90) % 360;
+  if (k === "t") eventPlacementMode = !eventPlacementMode;
+
+  if (tiles[k]) selectedTileKey = k;
+});
+
+window.addEventListener("keyup", (e) => {
+  keys[e.key.toLowerCase()] = false;
+});
+
+document.getElementById("layerSelect").addEventListener("change", (e) => {
+  activeLayer = parseInt(e.target.value, 10);
+});
+
+/* =========================
+   DRAG PAINT
+========================= */
+canvas.addEventListener("mousedown", (e) => {
+  if (!editMode) return;
+  isDragging = true;
+  paintAtMouse(e);
+});
+canvas.addEventListener("mousemove", (e) => {
+  if (!isDragging || !editMode) return;
+  paintAtMouse(e);
+});
+window.addEventListener("mouseup", () => { isDragging = false; });
+
+function mouseToTile(e){
+  const rect = canvas.getBoundingClientRect();
+  const tx = Math.floor((e.clientX - rect.left) / TILE_SIZE);
+  const ty = Math.floor((e.clientY - rect.top) / TILE_SIZE);
+  return { tx, ty };
+}
+
+function paintAtMouse(e){
+  const {tx, ty} = mouseToTile(e);
+  if (tx < 0 || ty < 0 || tx >= MAP_WIDTH || ty >= MAP_HEIGHT) return;
+
+  const coordKey = `${tx},${ty}`;
+
+  // Erase removes BOTH tiles and events
+  if (eraseMode) {
+    map[activeLayer][ty][tx] = null;
+    if (events[coordKey]) delete events[coordKey];
+    return;
+  }
+
+  // Event placement mode
+  if (eventPlacementMode && currentEventTemplate) {
+    const clone = (typeof structuredClone === "function")
+      ? structuredClone(currentEventTemplate)
+      : JSON.parse(JSON.stringify(currentEventTemplate));
+    events[coordKey] = clone;
+    return;
+  }
+
+  // Tile painting
+  map[activeLayer][ty][tx] = { key: selectedTileKey, rot: currentRotation };
+}
+
+/* =========================
+   TILE UPLOAD
+========================= */
+async function loadImageFromFile(file){
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = URL.createObjectURL(file);
+  });
+}
+
+async function fileToDataURL(file){
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+document.getElementById("uploadTileBtn").addEventListener("click", async () => {
+  try {
+    if (window.showOpenFilePicker) {
+      const [handle] = await window.showOpenFilePicker({
+        types: [{ description:"Images", accept: { "image/*": [".png",".jpg",".jpeg",".gif"] } }]
+      });
+      const file = await handle.getFile();
+      uploadedImage = await loadImageFromFile(file);
+      uploadedImageDataURL = await fileToDataURL(file);
+      alert("Image loaded successfully.");
+    } else {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = "image/*";
+      input.onchange = async () => {
+        const file = input.files[0];
+        if (!file) return;
+        uploadedImage = await loadImageFromFile(file);
+        uploadedImageDataURL = await fileToDataURL(file);
+        alert("Image loaded successfully.");
+      };
+      input.click();
+    }
+  } catch (err) {
+    console.log("Upload cancelled or failed:", err);
+  }
+});
+
+document.getElementById("saveTileBtn").addEventListener("click", () => {
+  const name = document.getElementById("tileName").value.trim();
+  const key = document.getElementById("tileKey").value.trim().toLowerCase();
+  const collision = document.getElementById("tileCollision").checked;
+
+  if (!name || !key) return alert("Enter tile name and keybind.");
+  if (!uploadedImage) return alert("Upload an image first.");
+  if (key.length !== 1) return alert("Key bind must be a single character.");
+
+  const reserved = ["e","t","r","f","x","1","2","3","w","a","s","d"];
+  if (reserved.includes(key)) return alert("That key is reserved. Choose another.");
+
+  tiles[key] = { name, image: uploadedImage, imageData: uploadedImageDataURL, collision };
+  selectedTileKey = key;
+
+  document.getElementById("tileName").value = "";
+  document.getElementById("tileKey").value = "";
+  document.getElementById("tileCollision").checked = false;
+  uploadedImage = null;
+  uploadedImageDataURL = null;
+
+  alert("Tile saved. Press its keybind to select it.");
+});
+
+/* =========================
+   EVENT EDITOR - Dialogue Tree Builder
+========================= */
+const stateSelect = document.getElementById("stateSelect");
+const addStateBtn = document.getElementById("addStateBtn");
+const stateText = document.getElementById("stateText");
+const aiTalkToggle = document.getElementById("aiTalkToggle");
+const optionCount = document.getElementById("optionCount");
+const saveStateBtn = document.getElementById("saveStateBtn");
+const optionFields = document.getElementById("optionFields");
+
+let editorDialogueTree = {
+  start: 0,
+  nodes: [
+    { text: "", options: [] }
+  ]
+};
+
+let currentStateIdx = 0;
+
+function ensureNode(index){
+  while (editorDialogueTree.nodes.length <= index) {
+    editorDialogueTree.nodes.push({ text: "", options: [] });
+  }
+}
+
+function refreshStateSelect(){
+  stateSelect.innerHTML = "";
+  editorDialogueTree.nodes.forEach((_, i) => {
+    const opt = document.createElement("option");
+    opt.value = String(i);
+    opt.textContent = `State ${i}`;
+    stateSelect.appendChild(opt);
+  });
+}
+
+function buildNextDropdown(selectedValue){
+  const sel = document.createElement("select");
+  const endOpt = document.createElement("option");
+  endOpt.value = "-1";
+  endOpt.textContent = "END";
+  sel.appendChild(endOpt);
+
+  editorDialogueTree.nodes.forEach((_, i) => {
+    const o = document.createElement("option");
+    o.value = String(i);
+    o.textContent = `State ${i}`;
+    sel.appendChild(o);
+  });
+
+  if (selectedValue === -1) sel.value = "-1";
+  else sel.value = String(selectedValue ?? -1);
+
+  return sel;
+}
+
+function clampOptionCount(n){
+  if (n < 0) return 0;
+  if (n > 3) return 3;
+  return n;
+}
+
+function renderOptionFields(stateIndex){
+  optionFields.innerHTML = "";
+  ensureNode(stateIndex);
+
+  const node = editorDialogueTree.nodes[stateIndex];
+
+  // If AI Talk is enabled for this state, we don't render preset options.
+  if (node.aiTalk) {
+    optionFields.innerHTML = `<div class="smallnote">AI Talk enabled for this state. The player will type their response instead of choosing options 1/2/3.</div>`;
+    return;
+  }
+
+  const desired = clampOptionCount(parseInt(optionCount.value, 10));
+
+  node.options = node.options || [];
+  // preserve existing option text, just adjust length
+  while (node.options.length < desired) node.options.push({ reply: "", next: -1 });
+  if (node.options.length > desired) node.options.length = desired;
+
+  for (let i=0; i<desired; i++){
+    const wrapper = document.createElement("div");
+
+    const reply = document.createElement("input");
+    reply.type = "text";
+    reply.id = `optReply_${i}`;
+    reply.placeholder = `Option ${i+1} (player response)`;
+    reply.style.width = "360px";
+    reply.value = node.options[i]?.reply ?? "";
+
+    const nextSel = buildNextDropdown(node.options[i]?.next ?? -1);
+    nextSel.id = `optNext_${i}`;
+
+    wrapper.appendChild(document.createTextNode(`${i+1}) `));
+    wrapper.appendChild(reply);
+    wrapper.appendChild(document.createTextNode("  →  "));
+    wrapper.appendChild(nextSel);
+
+    optionFields.appendChild(wrapper);
+  }
+}
+
+function loadStateToUI(stateIndex){
+  ensureNode(stateIndex);
+  const node = editorDialogueTree.nodes[stateIndex];
+
+  stateText.value = node.text ?? "";
+
+  // AI Talk: free text input instead of preset options.
+  aiTalkToggle.checked = !!node.aiTalk;
+  optionCount.disabled = !!node.aiTalk;
+
+  const count = node.aiTalk ? 0 : clampOptionCount((node.options || []).length);
+  optionCount.value = String(count);
+
+  renderOptionFields(stateIndex);
+}
+
+function saveStateFromUI(stateIndex){
+  ensureNode(stateIndex);
+  const node = editorDialogueTree.nodes[stateIndex];
+
+  node.text = stateText.value ?? "";
+
+  node.aiTalk = !!aiTalkToggle.checked;
+
+  // If AI Talk is on, this state uses no preset options.
+  const desired = node.aiTalk ? 0 : clampOptionCount(parseInt(optionCount.value, 10));
+  node.options = node.options || [];
+  node.options.length = desired;
+  if (desired === 0) { node.options = []; }
+
+  for (let i=0; i<desired; i++){
+    const replyEl = document.getElementById(`optReply_${i}`);
+    const nextEl = document.getElementById(`optNext_${i}`);
+    const reply = replyEl ? replyEl.value : "";
+    const next = nextEl ? parseInt(nextEl.value, 10) : -1;
+
+    node.options[i] = { reply: reply ?? "", next: Number.isFinite(next) ? next : -1 };
+  }
+}
+
+// init
+refreshStateSelect();
+stateSelect.value = "0";
+currentStateIdx = 0;
+loadStateToUI(0);
+
+// switching state: save current, then load new
+stateSelect.addEventListener("change", () => {
+  saveStateFromUI(currentStateIdx);
+  currentStateIdx = parseInt(stateSelect.value, 10) || 0;
+  loadStateToUI(currentStateIdx);
+});
+
+addStateBtn.addEventListener("click", () => {
+  saveStateFromUI(currentStateIdx);
+  editorDialogueTree.nodes.push({ text: "", options: [] });
+  refreshStateSelect();
+  currentStateIdx = editorDialogueTree.nodes.length - 1;
+  stateSelect.value = String(currentStateIdx);
+  loadStateToUI(currentStateIdx);
+});
+
+optionCount.addEventListener("change", () => {
+  // Don’t lose edits: save first, then rerender fields with new count
+  saveStateFromUI(currentStateIdx);
+  loadStateToUI(currentStateIdx);
+});
+
+aiTalkToggle.addEventListener("change", () => {
+  // Save current state, then reload UI so option fields enable/disable correctly.
+  saveStateFromUI(currentStateIdx);
+  loadStateToUI(currentStateIdx);
+});
+
+// Save Text button: explicitly persist current state's content
+saveStateBtn.addEventListener("click", () => {
+  saveStateFromUI(currentStateIdx);
+  alert(`Saved State ${currentStateIdx}.`);
+});
+
+document.getElementById("saveEventBtn").addEventListener("click", () => {
+  const name = document.getElementById("eventName").value.trim();
+  const trigger = document.getElementById("eventTrigger").value;
+
+  if (!name) return alert("Enter event name.");
+
+  // Save current state edits into tree
+  saveStateFromUI(currentStateIdx);
+
+  if (!editorDialogueTree.nodes[0] || (editorDialogueTree.nodes[0].text ?? "").trim() === "") {
+    return alert("State 0 needs some dialogue text.");
+  }
+
+  const treeClone = (typeof structuredClone === "function")
+    ? structuredClone(editorDialogueTree)
+    : JSON.parse(JSON.stringify(editorDialogueTree));
+
+  currentEventTemplate = {
+    name,
+    trigger,
+    dialogueTree: treeClone
+  };
+
+  alert("Event template saved. Toggle T and click tiles to place it.");
+});
+
+
+/* =========================
+   SAVE / LOAD MAP (JSON + File System Access API)
+   Saves: map layers, events, tile registry (incl. uploaded images as data URLs), and player position.
+========================= */
+
+function exportGameState(){
+  // Tiles: strip runtime Image objects, keep serializable fields
+  const tilesOut = {};
+  for (const [k, t] of Object.entries(tiles)){
+    tilesOut[k] = {
+      name: t.name ?? "",
+      collision: !!t.collision,
+      color: t.color ?? null,
+      imageData: t.imageData ?? null
+    };
+  }
+
+  // Map: already JSON-safe (null or {key,rot})
+  // Events: JSON-safe (plain objects)
+  return {
+    version: 1,
+    meta: {
+      tileSize: TILE_SIZE,
+      mapWidth: MAP_WIDTH,
+      mapHeight: MAP_HEIGHT,
+      layerCount: LAYER_COUNT
+    },
+    tiles: tilesOut,
+    map: map,
+    events: events,
+    player: { x: player?.x ?? 0, y: player?.y ?? 0 }
+  };
+}
+
+async function rebuildTilesFromData(tilesIn){
+  // Clear existing tiles (keep object identity)
+  for (const k in tiles) delete tiles[k];
+
+  const imagePromises = [];
+
+  for (const [k, t] of Object.entries(tilesIn || {})){
+    const tile = {
+      name: t?.name ?? "",
+      collision: !!t?.collision
+    };
+
+    if (t?.color) tile.color = t.color;
+
+    if (t?.imageData && typeof t.imageData === "string" && t.imageData.startsWith("data:")){
+      tile.imageData = t.imageData;
+      const img = new Image();
+      tile.image = img;
+      const p = new Promise((resolve) => {
+        img.onload = () => resolve();
+        img.onerror = () => resolve(); // don't hard-fail the whole load
+      });
+      img.src = t.imageData;
+      imagePromises.push(p);
+    }
+
+    tiles[k] = tile;
+  }
+
+  await Promise.all(imagePromises);
+}
+
+function rebuildMapFromData(mapIn){
+  // Validate shape loosely; then copy into existing map
+  for (let l=0; l<LAYER_COUNT; l++){
+    for (let y=0; y<MAP_HEIGHT; y++){
+      for (let x=0; x<MAP_WIDTH; x++){
+        map[l][y][x] = null;
+      }
+    }
+  }
+
+  if (!Array.isArray(mapIn)) return;
+
+  for (let l=0; l<Math.min(LAYER_COUNT, mapIn.length); l++){
+    const layer = mapIn[l];
+    if (!Array.isArray(layer)) continue;
+    for (let y=0; y<Math.min(MAP_HEIGHT, layer.length); y++){
+      const row = layer[y];
+      if (!Array.isArray(row)) continue;
+      for (let x=0; x<Math.min(MAP_WIDTH, row.length); x++){
+        const cell = row[x];
+        if (!cell) { map[l][y][x] = null; continue; }
+        // sanitize
+        const key = String(cell.key ?? "");
+        const rot = Number(cell.rot ?? 0);
+        map[l][y][x] = { key, rot: Number.isFinite(rot) ? rot : 0 };
+      }
+    }
+  }
+}
+
+function rebuildEventsFromData(eventsIn){
+  for (const k in events) delete events[k];
+  if (!eventsIn || typeof eventsIn !== "object") return;
+
+  for (const [coord, ev] of Object.entries(eventsIn)){
+    // Expect "x,y"
+    if (!/^\d+,\d+$/.test(coord)) continue;
+    // Keep plain JSON
+    events[coord] = ev;
+  }
+}
+
+async function importGameState(state){
+  try{
+    closeDialogue();
+    lockedEventKey = null;
+
+    if (!state || typeof state !== "object") throw new Error("Invalid JSON root.");
+
+    // Optional: basic compatibility check
+    const meta = state.meta || {};
+    if (meta.mapWidth && meta.mapWidth !== MAP_WIDTH) {
+      console.warn("Loaded mapWidth differs from engine MAP_WIDTH; will clamp to engine size.");
+    }
+    if (meta.mapHeight && meta.mapHeight !== MAP_HEIGHT) {
+      console.warn("Loaded mapHeight differs from engine MAP_HEIGHT; will clamp to engine size.");
+    }
+
+    await rebuildTilesFromData(state.tiles);
+    rebuildMapFromData(state.map);
+    rebuildEventsFromData(state.events);
+
+    if (state.player && typeof state.player === "object"){
+      const px = Number(state.player.x ?? player.x);
+      const py = Number(state.player.y ?? player.y);
+      if (Number.isFinite(px)) player.x = px;
+      if (Number.isFinite(py)) player.y = py;
+    }
+
+    // Make sure selected tile still exists
+    if (!tiles[selectedTileKey]) {
+      const firstKey = Object.keys(tiles)[0];
+      if (firstKey) selectedTileKey = firstKey;
+    }
+
+    alert("Map loaded.");
+  } catch (err){
+    console.error(err);
+    alert("Failed to load map: " + (err?.message || err));
+  }
+}
+
+async function saveJSONToFile(obj){
+  const json = JSON.stringify(obj, null, 2);
+
+  if (window.showSaveFilePicker){
+    const handle = await window.showSaveFilePicker({
+      suggestedName: "map.json",
+      types: [{ description: "JSON", accept: { "application/json": [".json"] } }]
+    });
+    const writable = await handle.createWritable();
+    await writable.write(json);
+    await writable.close();
+  } else {
+    // Fallback download for browsers without FS Access API
+    const blob = new Blob([json], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "map.json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+}
+
+async function openJSONFile(){
+  if (window.showOpenFilePicker){
+    const [handle] = await window.showOpenFilePicker({
+      types: [{ description: "JSON", accept: { "application/json": [".json"] } }],
+      multiple: false
+    });
+    const file = await handle.getFile();
+    const text = await file.text();
+    return JSON.parse(text);
+  }
+
+  return new Promise((resolve, reject) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = "application/json,.json";
+    input.onchange = async () => {
+      try{
+        const file = input.files?.[0];
+        if (!file) return reject(new Error("No file selected."));
+        const text = await file.text();
+        resolve(JSON.parse(text));
+      } catch (e){
+        reject(e);
+      }
+    };
+    input.click();
+  });
+}
+
+document.getElementById("saveBtn").addEventListener("click", async () => {
+  try{
+    const state = exportGameState();
+    await saveJSONToFile(state);
+    alert("Map saved.");
+  } catch (err){
+    console.error(err);
+    alert("Failed to save map: " + (err?.message || err));
+  }
+});
+
+document.getElementById("loadBtn").addEventListener("click", async () => {
+  try{
+    const state = await openJSONFile();
+    await importGameState(state);
+  } catch (err){
+    console.error(err);
+    alert("Load cancelled or failed: " + (err?.message || err));
+  }
+});
+
+/* =========================
+   PLAYER
+========================= */
+class Player{
+  constructor(x,y){
+    this.x=x; this.y=y;
+    this.size=TILE_SIZE;
+    this.speed=1;
+    this.sprint=2;
+  }
+
+  update(){
+    if (editMode || isDialogueOpen()) return;
+
+    let dx = 0, dy = 0;
+    if (keys["w"]) dy -= this.speed;
+    if (keys["s"]) dy += this.speed;
+    if (keys["a"]) dx -= this.speed;
+    if (keys["d"]) dx += this.speed;
+
+    if (keys["w"] && keys["Enter"]) dy -= this.sprint;
+    if (keys["s"] && keys["Enter"]) dy += this.sprint;
+    if (keys["a"] && keys["Enter"]) dx -= this.sprint;
+    if (keys["d"] && keys["Enter"]) dx += this.sprint;    
+    
+
+
+    if (!this.collides(this.x + dx, this.y)) this.x += dx;
+    if (!this.collides(this.x, this.y + dy)) this.y += dy;
+
+    this.checkEvents();
+  }
+
+  collides(x,y){
+    const left   = Math.floor(x / TILE_SIZE);
+    const right  = Math.floor((x + this.size - 1) / TILE_SIZE);
+    const top    = Math.floor(y / TILE_SIZE);
+    const bottom = Math.floor((y + this.size - 1) / TILE_SIZE);
+
+    for (let l=0; l<LAYER_COUNT; l++){
+      for (const [tx,ty] of [[left,top],[right,top],[left,bottom],[right,bottom]]){
+        const cell = map[l][ty]?.[tx];
+        if (cell && tiles[cell.key]?.collision) return true;
+      }
+    }
+    return false;
+  }
+
+  checkEvents(){
+    const tx = Math.floor((this.x + this.size/2) / TILE_SIZE);
+    const ty = Math.floor((this.y + this.size/2) / TILE_SIZE);
+    const key = `${tx},${ty}`;
+    const ev = events[key];
+
+    if (lockedEventKey && lockedEventKey !== key) lockedEventKey = null;
+    if (!ev) return;
+    if (lockedEventKey === key) return;
+
+    if (ev.trigger === "touch") {
+      lockedEventKey = key;
+      startDialogue(key, ev.dialogueTree?.start ?? 0);
+      return;
+    }
+
+    if (ev.trigger === "press" && keys["f"]) {
+      lockedEventKey = key;
+      startDialogue(key, ev.dialogueTree?.start ?? 0);
+      return;
+    }
+  }
+
+  draw(){
+    ctx.fillStyle="red";
+    ctx.fillRect(this.x, this.y, this.size, this.size);
+  }
+}
+
+/* =========================
+   DRAWING
+========================= */
+function drawMap(){
+  for (let l=0; l<LAYER_COUNT; l++){
+    for (let y=0; y<MAP_HEIGHT; y++){
+      for (let x=0; x<MAP_WIDTH; x++){
+        const cell = map[l][y][x];
+        if (!cell) continue;
+
+        const tile = tiles[cell.key];
+        ctx.save();
+        ctx.translate(x*TILE_SIZE + TILE_SIZE/2, y*TILE_SIZE + TILE_SIZE/2);
+        ctx.rotate((cell.rot || 0) * Math.PI / 180);
+
+        if (tile?.image) {
+          ctx.drawImage(tile.image, -TILE_SIZE/2, -TILE_SIZE/2, TILE_SIZE, TILE_SIZE);
+        } else {
+          ctx.fillStyle = tile?.color || "white";
+          ctx.fillRect(-TILE_SIZE/2, -TILE_SIZE/2, TILE_SIZE, TILE_SIZE);
+        }
+        ctx.restore();
+      }
+    }
+  }
+
+  // Event markers
+  ctx.fillStyle="yellow";
+  for (const key in events){
+    const [x,y] = key.split(",").map(Number);
+    ctx.fillRect(x*TILE_SIZE + 8, y*TILE_SIZE + 8, 16, 16);
+  }
+}
+
+/* =========================
+   STATUS BAR
+========================= */
+function updateStatus(){
+  const tileList = Object.entries(tiles)
+    .map(([k,v]) => `${k}:${v.name}`)
+    .join(" | ");
+
+  const toolName = eraseMode ? "ERASE" : (tiles[selectedTileKey]?.name || selectedTileKey);
+
+  editorStatus.innerHTML =
+    `Mode: ${editMode ? "EDIT" : "PLAY"} | ` +
+    `Layer: ${layerNames[activeLayer]} | ` +
+    `Tool: ${toolName} | ` +
+    `Rotation: ${currentRotation}° | ` +
+    `EventPlace: ${eventPlacementMode ? "ON" : "OFF"} | ` +
+    `Tiles: ${tileList} | ` +
+    `WASD=Move  E=Toggle  T=PlaceEvent  F=Trigger  Delete=Erase(tiles+events)  R=Rotate  Click+Drag=Paint  1/2/3=Choose  X=Close`;
+}
+
+/* =========================
+   LOOP
+========================= */
+const player = new Player(100,100);
+
+function loop(){
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  player.update();
+  drawMap();
+  player.draw();
+  updateStatus();
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
